@@ -24,13 +24,22 @@ jobs:
         with:
           go-version: '1.22'
 
-      # 安装 Windows 交叉编译工具链（仅用于 Windows 版本）
+      # ========== 新增：安装 Node.js 用于构建前端 ==========
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: front/package-lock.json
+      # ==================================================
+
+      # 安装 Windows 交叉编译工具链
       - name: Install mingw for Windows build
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
 
-      # 安装 Zig 工具链：内置 musl 全架构 libc，用于 Linux 全静态编译
+      # 安装 Zig 工具链：用于 Linux 全静态 musl 编译
       - name: Setup Zig
         uses: korandoru/setup-zig@v1
         with:
@@ -47,7 +56,6 @@ jobs:
             TAG="${GITHUB_REF_NAME}"
           fi
 
-          # 版本号清洗，兼容 Docker 标签规范
           VERSION=$(echo "$VERSION" | sed -E 's/^[vV]+//; s/^[.-]+//; s/[[:space:]]//g' | tr '[:upper:]' '[:lower:]')
 
           if [ -z "$VERSION" ]; then
@@ -60,6 +68,21 @@ jobs:
           echo "Version: $VERSION"
           echo "Tag: $TAG"
 
+      # ========== 新增：构建前端静态页面并复制到后端目录 ==========
+      - name: Build frontend and embed into server
+        run: |
+          # 构建前端 Vue 项目
+          cd front
+          npm install
+          npm run build
+          cd ..
+
+          # 将构建产物复制到 server/dist 目录，与 Go 代码 embed 路径对齐
+          cp -r front/dist server/
+          echo "前端构建完成，已复制到 server/dist"
+          ls -lh server/dist/
+      # ========================================================
+
       # 全量编译：Linux 全静态通用版 + Windows 版
       - name: Build all binaries
         run: |
@@ -68,7 +91,7 @@ jobs:
 
           cd server
           
-          # 1. Linux amd64 全静态版（CGO 开启，musl 静态链接，glibc/musl 系统通用）
+          # 1. Linux amd64 全静态版（glibc/musl 通用，含前端页面）
           CGO_ENABLED=1 GOOS=linux GOARCH=amd64 \
           CC="zig cc -target x86_64-linux-musl" \
           CXX="zig c++ -target x86_64-linux-musl" \
@@ -77,7 +100,7 @@ jobs:
             -ldflags "-s -w -X main.version=${VERSION} -linkmode external -extldflags '-static'" \
             .
 
-          # 2. Linux arm64 全静态版（CGO 开启，musl 静态链接，OpenWrt/Docker 通用）
+          # 2. Linux arm64 全静态版（OpenWrt/Docker 通用，含前端页面）
           CGO_ENABLED=1 GOOS=linux GOARCH=arm64 \
           CC="zig cc -target aarch64-linux-musl" \
           CXX="zig c++ -target aarch64-linux-musl" \
@@ -86,7 +109,7 @@ jobs:
             -ldflags "-s -w -X main.version=${VERSION} -linkmode external -extldflags '-static'" \
             .
 
-          # 3. Windows amd64 版（CGO 开启，mingw 编译）
+          # 3. Windows amd64 版
           CGO_ENABLED=1 GOOS=windows GOARCH=amd64 \
           CC=x86_64-w64-mingw32-gcc \
           CXX=x86_64-w64-mingw32-g++ \
@@ -95,14 +118,13 @@ jobs:
             -ldflags "-s -w -X main.version=${VERSION}" \
             .
 
-          # 验证产物信息
           echo "=== Linux 产物类型验证 ==="
           file ../build/linux/forward_server_linux_amd64_${VERSION}
           file ../build/linux/forward_server_linux_arm64_${VERSION}
           echo "=== 最终产物列表 ==="
           ls -lh ../build/linux/ ../build/windows/
 
-      # 复制到 Docker 构建目录（全静态二进制兼容 Alpine musl 环境）
+      # 复制到 Docker 构建目录
       - name: Prepare Docker build files
         run: |
           cp build/linux/* scripts/docker/
