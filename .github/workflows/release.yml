@@ -24,6 +24,18 @@ jobs:
         with:
           go-version: '1.22'
 
+      # 安装 Windows 交叉编译工具链（仅用于 Windows 版本）
+      - name: Install mingw for Windows build
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
+
+      # 安装 Zig 工具链：内置 musl 全架构 libc，用于 Linux 全静态编译
+      - name: Setup Zig
+        uses: korandoru/setup-zig@v1
+        with:
+          zig-version: 0.13.0
+
       - name: Determine version
         id: version
         run: |
@@ -48,37 +60,49 @@ jobs:
           echo "Version: $VERSION"
           echo "Tag: $TAG"
 
-      # 统一纯静态编译：glibc / musl 环境通吃，文件名与原版完全一致
-      - name: Build all binaries (static, glibc+musl compatible)
+      # 全量编译：Linux 全静态通用版 + Windows 版
+      - name: Build all binaries
         run: |
           VERSION=${{ steps.version.outputs.version }}
           mkdir -p build/linux build/windows
 
           cd server
           
-          # 1. Linux amd64 纯静态版 → 兼容所有 x86_64 Linux（glibc/musl 通吃）
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-          go build -o ../build/linux/forward_server_linux_amd64_${VERSION} \
-            -ldflags "-s -w -X main.version=${VERSION}" .
+          # 1. Linux amd64 全静态版（CGO 开启，musl 静态链接，glibc/musl 系统通用）
+          CGO_ENABLED=1 GOOS=linux GOARCH=amd64 \
+          CC="zig cc -target x86_64-linux-musl" \
+          CXX="zig c++ -target x86_64-linux-musl" \
+          go build \
+            -o ../build/linux/forward_server_linux_amd64_${VERSION} \
+            -ldflags "-s -w -X main.version=${VERSION} -linkmode external -extldflags '-static'" \
+            .
 
-          # 2. Linux arm64 纯静态版 → 兼容所有 ARM64 Linux（glibc/musl 通吃，含 OpenWrt）
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
-          go build -o ../build/linux/forward_server_linux_arm64_${VERSION} \
-            -ldflags "-s -w -X main.version=${VERSION}" .
+          # 2. Linux arm64 全静态版（CGO 开启，musl 静态链接，OpenWrt/Docker 通用）
+          CGO_ENABLED=1 GOOS=linux GOARCH=arm64 \
+          CC="zig cc -target aarch64-linux-musl" \
+          CXX="zig c++ -target aarch64-linux-musl" \
+          go build \
+            -o ../build/linux/forward_server_linux_arm64_${VERSION} \
+            -ldflags "-s -w -X main.version=${VERSION} -linkmode external -extldflags '-static'" \
+            .
 
-          # 3. Windows amd64 版
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
-          go build -o ../build/windows/forward_server_windows_amd64_${VERSION}.exe \
-            -ldflags "-s -w -X main.version=${VERSION}" .
+          # 3. Windows amd64 版（CGO 开启，mingw 编译）
+          CGO_ENABLED=1 GOOS=windows GOARCH=amd64 \
+          CC=x86_64-w64-mingw32-gcc \
+          CXX=x86_64-w64-mingw32-g++ \
+          go build \
+            -o ../build/windows/forward_server_windows_amd64_${VERSION}.exe \
+            -ldflags "-s -w -X main.version=${VERSION}" \
+            .
 
-          # 验证产物
+          # 验证产物信息
           echo "=== Linux 产物类型验证 ==="
           file ../build/linux/forward_server_linux_amd64_${VERSION}
           file ../build/linux/forward_server_linux_arm64_${VERSION}
           echo "=== 最终产物列表 ==="
           ls -lh ../build/linux/ ../build/windows/
 
-      # 复制到 Docker 构建目录（纯静态二进制在 Alpine 容器内可直接运行）
+      # 复制到 Docker 构建目录（全静态二进制兼容 Alpine musl 环境）
       - name: Prepare Docker build files
         run: |
           cp build/linux/* scripts/docker/
