@@ -24,15 +24,6 @@ jobs:
         with:
           go-version: '1.22'
 
-      - name: Install cross compilers
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            gcc-aarch64-linux-gnu \
-            g++-aarch64-linux-gnu \
-            gcc-mingw-w64-x86-64 \
-            g++-mingw-w64-x86-64
-
       - name: Determine version
         id: version
         run: |
@@ -43,19 +34,56 @@ jobs:
             VERSION="${GITHUB_REF_NAME}"
             TAG="${GITHUB_REF_NAME}"
           fi
-          VERSION=$(echo "$VERSION" | sed 's/^[vV]*//; s/^[[:space:]]*//; s/[[:space:]]*$//')
+
+          # 版本号清洗，兼容 Docker 标签规范
+          VERSION=$(echo "$VERSION" | sed -E 's/^[vV]+//; s/^[.-]+//; s/[[:space:]]//g' | tr '[:upper:]' '[:lower:]')
+
+          if [ -z "$VERSION" ]; then
+            VERSION="latest"
+          fi
+
           echo "version=$VERSION" >> $GITHUB_OUTPUT
           echo "tag=$TAG" >> $GITHUB_OUTPUT
 
           echo "Version: $VERSION"
           echo "Tag: $TAG"
 
-      - name: Build
+      # 统一纯静态编译：glibc / musl 环境通吃，文件名与原版完全一致
+      - name: Build all binaries (static, glibc+musl compatible)
         run: |
-          chmod +x scripts/build_all.sh
-          ./scripts/build_all.sh ${{ steps.version.outputs.version }}
+          VERSION=${{ steps.version.outputs.version }}
+          mkdir -p build/linux build/windows
+
+          cd server
+          
+          # 1. Linux amd64 纯静态版 → 兼容所有 x86_64 Linux（glibc/musl 通吃）
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+          go build -o ../build/linux/forward_server_linux_amd64_${VERSION} \
+            -ldflags "-s -w -X main.version=${VERSION}" .
+
+          # 2. Linux arm64 纯静态版 → 兼容所有 ARM64 Linux（glibc/musl 通吃，含 OpenWrt）
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
+          go build -o ../build/linux/forward_server_linux_arm64_${VERSION} \
+            -ldflags "-s -w -X main.version=${VERSION}" .
+
+          # 3. Windows amd64 版
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
+          go build -o ../build/windows/forward_server_windows_amd64_${VERSION}.exe \
+            -ldflags "-s -w -X main.version=${VERSION}" .
+
+          # 验证产物
+          echo "=== Linux 产物类型验证 ==="
+          file ../build/linux/forward_server_linux_amd64_${VERSION}
+          file ../build/linux/forward_server_linux_arm64_${VERSION}
+          echo "=== 最终产物列表 ==="
+          ls -lh ../build/linux/ ../build/windows/
+
+      # 复制到 Docker 构建目录（纯静态二进制在 Alpine 容器内可直接运行）
+      - name: Prepare Docker build files
+        run: |
           cp build/linux/* scripts/docker/
-          ls scripts/docker/
+          echo "=== Docker 构建目录文件 ==="
+          ls -lh scripts/docker/
 
       - name: Create or Update Release
         uses: softprops/action-gh-release@v2
